@@ -1,9 +1,15 @@
 import { ObjectId } from "mongodb";
+import { z } from "zod";
 import { getDB } from "../../config/db.js";
-import { getStripe, isWebhookConfigured } from "../../config/stripe.js";
-import { HttpError, paginationMeta, parsePagination, roundMoney } from "../../utils/helpers.js";
+import { getStripe, isStripeConfigured, isWebhookConfigured } from "../../config/stripe.js";
+import { HttpError, paginationMeta, parsePagination } from "../../utils/helpers.js";
 import { notify, notifyAdmins } from "../../utils/notify.js";
-import { formatPayment, formatOrder } from "../orders/helpers.js";
+import { formatPayment, formatOrder, hydrateOrders } from "../orders/helpers.js";
+
+const verifySessionSchema = z.object({
+  sessionId: z.string().trim().min(10, "Invalid Stripe session ID").max(200),
+  orderId: z.string().regex(/^[0-9a-fA-F]{24}$/, "Invalid order ID").optional(),
+});
 
 function isObjectIdString(value) {
   return typeof value === "string" && /^[0-9a-fA-F]{24}$/.test(value);
@@ -256,6 +262,105 @@ async function handleCheckoutFailedOrExpired(session, eventId, reason) {
       metadata: { orderId: order._id.toString() },
     });
   }
+}
+
+/**
+ * POST /api/payments/verify-session
+ * Verifies a Stripe Checkout Session directly with Stripe's API (no webhook needed),
+ * checks user ownership, order match, amount, and currency, then fulfils the order.
+ */
+export async function verifyCheckoutSession(req, res) {
+  const { sessionId, orderId: requestedOrderId } = verifySessionSchema.parse(req.body || {});
+  if (!isStripeConfigured()) {
+    throw new HttpError(503, "Stripe is not configured on the server");
+  }
+
+  let session;
+  try {
+    session = await getStripe().checkout.sessions.retrieve(sessionId);
+  } catch (error) {
+    if (error?.statusCode === 404 || error?.code === "resource_missing") {
+      throw new HttpError(404, "Stripe checkout session was not found");
+    }
+    throw new HttpError(400, "Could not verify Stripe checkout session");
+  }
+
+  const metadataOrderId = session.metadata?.orderId || session.client_reference_id;
+  if (!isObjectIdString(metadataOrderId)) {
+    throw new HttpError(400, "Checkout session does not reference a valid order");
+  }
+  if (requestedOrderId && requestedOrderId !== metadataOrderId) {
+    throw new HttpError(400, "Checkout session does not match this order");
+  }
+
+  const db = getDB();
+  const order = await db.collection("orders").findOne({ _id: new ObjectId(metadataOrderId) });
+  if (!order) {
+    throw new HttpError(404, "Order not found");
+  }
+
+  // Only the buyer who owns the order may verify it.
+  if (!order.buyerId.equals(req.user._id)) {
+    throw new HttpError(403, "You do not have permission to verify this payment");
+  }
+  if (session.metadata?.buyerId && session.metadata.buyerId !== req.user._id.toString()) {
+    throw new HttpError(403, "Checkout session belongs to another user");
+  }
+  if (order.stripeSessionId !== session.id) {
+    throw new HttpError(400, "Checkout session ID does not match this order");
+  }
+
+  // Verify amount and currency match the database order.
+  const expectedCents = Math.round(Number(order.amount) * 100);
+  if (typeof session.amount_total === "number" && session.amount_total !== expectedCents) {
+    throw new HttpError(400, "Payment amount does not match the order total");
+  }
+  if (session.currency && session.currency.toLowerCase() !== (order.currency || "usd").toLowerCase()) {
+    throw new HttpError(400, "Payment currency does not match the order");
+  }
+
+  // Already processed: return the current order idempotently.
+  if (order.paymentStatus === "paid" || order.paymentStatus === "refunded") {
+    const [hydrated] = await hydrateOrders([order]);
+    return res.json({
+      verified: order.paymentStatus === "paid",
+      alreadyProcessed: true,
+      order: hydrated,
+    });
+  }
+
+  if (session.status === "expired") {
+    await handleCheckoutFailedOrExpired(session, `verify-${session.id}`, "session_expired");
+    const expiredOrder = await db.collection("orders").findOne({ _id: order._id });
+    const [hydrated] = await hydrateOrders([expiredOrder]);
+    return res.json({
+      verified: false,
+      sessionStatus: session.status,
+      paymentStatus: session.payment_status,
+      order: hydrated,
+    });
+  }
+
+  if (session.payment_status !== "paid") {
+    const [hydrated] = await hydrateOrders([order]);
+    return res.json({
+      verified: false,
+      sessionStatus: session.status,
+      paymentStatus: session.payment_status,
+      order: hydrated,
+    });
+  }
+
+  // Payment is confirmed by Stripe — fulfil the order atomically.
+  await fulfilPaidOrder(order, session, `verify-${session.id}`);
+  const updatedOrder = await db.collection("orders").findOne({ _id: order._id });
+  const [hydrated] = await hydrateOrders([updatedOrder]);
+
+  res.json({
+    verified: updatedOrder?.paymentStatus === "paid",
+    alreadyProcessed: false,
+    order: hydrated,
+  });
 }
 
 /**
