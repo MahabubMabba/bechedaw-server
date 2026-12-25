@@ -30,7 +30,8 @@ const checkoutSchema = z.object({
 });
 
 function clientUrl() {
-  return (process.env.CLIENT_URL || "http://localhost:3000").replace(/\/+$/, "");
+  const fallback = process.env.VERCEL === "1" ? "https://bechedaw-client-dusky.vercel.app" : "http://localhost:3000";
+  return (process.env.CLIENT_URL || fallback).replace(/\/+$/, "");
 }
 
 /**

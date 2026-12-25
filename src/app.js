@@ -32,6 +32,7 @@ const allowedOrigins = new Set(
   [
     process.env.CLIENT_URL,
     ...(process.env.CLIENT_URLS || "").split(","),
+    "https://bechedaw-client-dusky.vercel.app",
     ...(process.env.NODE_ENV !== "production" ? ["http://localhost:3000", "http://127.0.0.1:3000"] : []),
   ]
     .map((value) => (value || "").trim().replace(/\/+$/, ""))
@@ -52,6 +53,7 @@ app.use(
       if (!origin || allowedOrigins.has(origin.replace(/\/+$/, ""))) return callback(null, true);
       return callback(null, false);
     },
+    credentials: true,
     methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
     optionsSuccessStatus: 204,
