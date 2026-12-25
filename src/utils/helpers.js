@@ -74,7 +74,7 @@ export function isValidEmail(email) {
 
 export function isValidImageUrl(value) {
   if (typeof value !== "string") return false;
-  if (value.startsWith("/uploads/")) return true;
+  if (value.startsWith("/uploads/") || value.startsWith("/api/uploads/")) return true;
   try {
     const url = new URL(value);
     return url.protocol === "http:" || url.protocol === "https:";
